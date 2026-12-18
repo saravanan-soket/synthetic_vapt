@@ -1,0 +1,156 @@
+"""End to end with fake loop / loop-defensive binaries: queue -> clone -> patch -> audit -> capture -> Langfuse spans.
+
+No LLM, no podman, no network: GitHub URLs are rewritten to a local repo via git's url.insteadOf.
+Langfuse spans go to an in-memory OTel exporter so we can check the trace tree and TRACEPARENT nesting.
+"""
+import gzip
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from vapt_pipeline import tracing, urls
+from vapt_pipeline.config import Settings
+from vapt_pipeline.pipeline import process, results_path
+from vapt_pipeline.queue import Queue
+from vapt_pipeline.sandbox import WorkerSandbox
+
+FAKES = Path(__file__).parent / "fakes"
+
+
+@pytest.fixture
+def origin(tmp_path: Path) -> Path:
+    """A local 'github.com/acme/widget' with one commit."""
+    src = tmp_path / "gh" / "acme" / "widget.git"  # Repo.clone_url ends in .git
+    src.mkdir(parents=True)
+    run = lambda *a: subprocess.run(a, cwd=src, check=True, capture_output=True)
+    run("git", "init", "-q", "-b", "main")
+    (src / "app.py").write_text("import os\nos.system(input())\n")
+    run("git", "add", ".")
+    run("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init")
+    return tmp_path / "gh"
+
+
+def _settings(tmp_path: Path, monkeypatch) -> Settings:
+    for f in FAKES.iterdir():
+        f.chmod(0o755)
+    monkeypatch.setenv("FAKE_LOOP_RECORD", str(tmp_path / "loop_calls.jsonl"))
+    s = Settings(
+        queue_url=f"sqlite:///{tmp_path}/q.db", data_dir=tmp_path / "data",
+        defensive_bin=str(FAKES / "loop-defensive"), loop_bin=str(FAKES / "loop"),
+        loop_agent_dir=tmp_path / "loopcfg", run_name="test-run",
+    )
+    return s
+
+
+def _sandbox(s: Settings, origin: Path) -> WorkerSandbox:
+    sb = WorkerSandbox("host-w00", s)
+    sb.home.mkdir(parents=True)
+    (sb.home / ".gitconfig").write_text(f'[url "file://{origin}/"]\n\tinsteadOf = https://github.com/\n[protocol "file"]\n\tallow = always\n')
+    sb.prepare()
+    return sb
+
+
+def test_e2e_without_langfuse(tmp_path, origin, monkeypatch):
+    for k in ("LANGFUSE_HOST", "LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    s = _settings(tmp_path, monkeypatch)
+    q = Queue(s.queue_url)
+    q.add_many([urls.parse("https://github.com/acme/widget")])
+    job = q.claim("host-w00", 100)
+    sb = _sandbox(s, origin)
+
+    tracer = tracing.Tracer(s)
+    assert not tracer.enabled
+    out = process(job, sb, tracer, s, note=lambda **kw: q.note(job.id, **kw))
+    q.finish(job.id, "host-w00", out.status, out.result)
+
+    assert out.status == "done", out.result
+    st = out.result["stages"]
+    assert st["patch"]["final_status"] == "PATCH_VERIFIED" and st["patch"]["verified"] is True
+    assert st["audit"]["findings_reported"] == 2 and st["audit"]["overall_risk"] == "high"
+    assert st["patch"]["session"]["turns"] == 2 and st["patch"]["loop_trace_id"] == "ab" * 16
+    assert st["patch"]["commit"] == out.result["clone"]["sha"] == st["audit"]["commit"]
+
+    res = results_path(s, urls.parse("acme/widget"))
+    assert json.loads((res / "job.json").read_text())["status"] == "done"
+    assert (res / "patch/run/attempt-1/candidate.patch").is_file()
+    assert (res / "audit/run/findings.json").is_file()
+    assert not list(res.rglob("baseline")), "source trees must not be copied"
+    lines = gzip.open(res / "patch/session.jsonl.gz", "rt").read().splitlines()
+    assert len(lines) == 4 and json.loads(lines[1])["entry"]["message"]["content"][0]["type"] == "thinking"
+
+    # shim forwarded labels; no Langfuse -> no TRACEPARENT
+    calls = [json.loads(l) for l in (tmp_path / "loop_calls.jsonl").read_text().splitlines()]
+    a = calls[0]["argv"]
+    assert a[a.index("--trace-session") + 1] == "test-run:acme/widget"
+    assert "stage:patch" in a and "repo=acme/widget" in a and calls[0]["traceparent"] is None
+    # cleanup: job dir, clone and Loop configs gone
+    assert not sb.job_dir(job.id).exists() and not sb.bare_path(urls.parse("acme/widget")).exists()
+    assert not (sb.cache / "loop").exists()
+    assert q.counts() == {"done": 1}
+
+
+def test_permanent_clone_failure_is_skipped(tmp_path, origin, monkeypatch):
+    for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    s = _settings(tmp_path, monkeypatch)
+    q = Queue(s.queue_url)
+    q.add_many([urls.parse("acme/does-not-exist")])
+    job = q.claim("w", 100)
+    from vapt_pipeline.pipeline import Retryable
+
+    try:
+        out = process(job, _sandbox(s, origin), tracing.Tracer(s), s)
+        assert out.status == "skipped"
+    except Retryable as e:  # local file:// errors read "does not appear to be a git repository"
+        assert "git clone failed" in str(e)
+
+
+def test_e2e_langfuse_trace_tree(tmp_path, origin, monkeypatch):
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    monkeypatch.setenv("LANGFUSE_HOST", "http://127.0.0.1:9")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    s = _settings(tmp_path, monkeypatch)
+    q = Queue(s.queue_url)
+    q.add_many([urls.parse("acme/widget")])
+    job = q.claim("host-w00", 100)
+
+    exporter = InMemorySpanExporter()
+    tracer = tracing.Tracer.__new__(tracing.Tracer)
+    tracer.settings, tracer.enabled = s, True
+    tracer.lf = Langfuse(span_exporter=exporter, environment="vapt", flush_at=1)
+    scores = []
+    tracer.lf.create_score = lambda **kw: scores.append(kw)
+
+    out = process(job, _sandbox(s, origin), tracer, s)
+    tracer.lf.flush()
+    assert out.status == "done"
+
+    spans = {sp.name: sp for sp in exporter.get_finished_spans()}
+    assert {"vapt.repo", "vapt.clone", "vapt.patch", "vapt.audit"} <= set(spans)
+    root = spans["vapt.repo"]
+    trace_hex = f"{root.context.trace_id:032x}"
+    assert trace_hex == out.result["trace_id"]
+    for name in ("vapt.clone", "vapt.patch", "vapt.audit"):
+        assert spans[name].parent.span_id == root.context.span_id
+    assert root.attributes.get("session.id") == "test-run:acme/widget" or any(
+        v == "test-run:acme/widget" for v in root.attributes.values()
+    )
+
+    # Loop got a TRACEPARENT pointing at the stage span -> its spans nest under vapt.patch / vapt.audit
+    calls = [json.loads(l) for l in (tmp_path / "loop_calls.jsonl").read_text().splitlines()]
+    for call, stage in zip(calls, ("vapt.patch", "vapt.audit")):
+        _, tid, sid, _ = call["traceparent"].split("-")
+        assert tid == trace_hex and sid == f"{spans[stage].context.span_id:016x}"
+
+    by_name = {sc["name"]: sc["value"] for sc in scores}
+    assert by_name["patch_status"] == "PATCH_VERIFIED" and by_name["patch_verified"] == 1
+    assert by_name["audit_findings"] == 2.0 and by_name["audit_high_critical"] == 1.0
+    assert by_name["audit_overall_risk"] == "HIGH" and by_name["pipeline_status"] == "done"
+    assert all(sc["trace_id"] == trace_hex for sc in scores)

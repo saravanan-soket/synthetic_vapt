@@ -1,0 +1,144 @@
+"""One repo, end to end: clone -> /patch -> /audit -> capture -> scores -> cleanup."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Settings
+from .defensive import StageResult, run_stage
+from .queue import Job
+from .sandbox import CloneError, WorkerSandbox
+from .tracing import Tracer, loop_trace_env, truncate
+from .urls import Repo, parse
+
+
+class Retryable(Exception):
+    """Infra failure: put the job back (until attempts run out)."""
+
+
+@dataclass
+class Outcome:
+    status: str  # done | skipped
+    result: dict
+
+
+def results_path(settings: Settings, repo: Repo) -> Path:
+    shard = hashlib.sha1(repo.key.encode()).hexdigest()[:2]
+    return settings.results_dir / shard / f"{repo.owner}__{repo.name}"
+
+
+def process(job: Job, sandbox: WorkerSandbox, tracer: Tracer, settings: Settings, note=lambda **kw: None) -> Outcome:
+    base = parse(job.url)
+    if base is None:
+        return Outcome("skipped", {"reason": f"unparseable url {job.url!r}"})
+    repo = Repo(base.owner, base.name, job.ref or base.ref)
+    out = results_path(settings, repo)
+    if out.exists():
+        shutil.rmtree(out)  # an earlier, failed attempt
+    out.mkdir(parents=True)
+    job_dir = sandbox.job_dir(job.id)
+    shutil.rmtree(job_dir, ignore_errors=True)
+    job_dir.mkdir(parents=True)
+
+    result: dict = {
+        "repo": repo.key, "url": repo.url, "job_id": job.id, "attempt": job.attempts,
+        "worker": sandbox.worker_id, "started_at": time.time(), "results_dir": str(out), "stages": {},
+    }
+    trace_id = tracer.trace_id_for(repo, job.attempts)
+    result["trace_id"] = trace_id
+    note(trace_id=trace_id)
+    try:
+        with tracer.repo(repo, job.id, job.attempts, sandbox.worker_id) as root:
+            # 1. clone (network) -- once, reused by both workflows
+            with tracer.child("vapt.clone", as_type="tool", input={"url": repo.clone_url}) as span:
+                try:
+                    clone = sandbox.clone(repo, job_dir)
+                except CloneError as e:
+                    span.error(str(e))
+                    root.update(output={"status": "skipped" if e.permanent else "retry", "reason": str(e)})
+                    if e.permanent:
+                        result["skip_reason"] = str(e)
+                        _score_final(tracer, trace_id, "skipped", str(e))
+                        return _finish(out, result, "skipped")
+                    raise Retryable(str(e)) from e
+                span.update(output=clone)
+            result["clone"] = clone
+            note(commit_sha=clone["sha"])
+
+            # 2..n. the workflows, in order
+            for stage in settings.stages:
+                with tracer.child(
+                    f"vapt.{stage}", as_type="chain",
+                    input={"command": f"/{stage} {repo.url}", "commit": clone["sha"]},
+                ) as span:
+                    env = loop_trace_env(tracer, repo, stage, job.id, clone["sha"])
+                    sr = run_stage(stage, repo, sandbox, job_dir, out, settings, env)
+                    summary = sr.summary()
+                    if summary.get("commit") and summary["commit"] != clone["sha"]:
+                        summary["commit_mismatch"] = True  # the workflow re-cloned instead of reusing ours
+                    result["stages"][stage] = summary
+                    report_md = _read(out / stage / "run" / "report.md")
+                    span.update(
+                        output={"summary": summary, "report_md": truncate(report_md) if report_md else None},
+                        metadata={"tools": sr.session.get("tools"), "stderr_tail": sr.stderr_tail[-1500:]},
+                        level="WARNING" if not sr.ok else None,
+                    )
+                    _score_stage(tracer, trace_id, sr, summary)
+                    if _infra_failure(sr):
+                        span.error(f"{stage}: no session and no report (exit {sr.exit_code})")
+                        raise Retryable(f"{stage} produced nothing: exit={sr.exit_code} stderr={sr.stderr_tail[-600:]}")
+
+            result["finished_at"] = time.time()
+            root.update(output={k: v for k, v in result.items() if k in ("clone", "stages")})
+            _score_final(tracer, trace_id, "done")
+            return _finish(out, result, "done")
+    except Retryable:
+        # Keep the logs of a failed attempt next to the queue error, drop the rest.
+        if out.exists() and not any(out.rglob("*.log")):
+            shutil.rmtree(out, ignore_errors=True)
+        raise
+    finally:
+        sandbox.cleanup(repo, job_dir)
+        tracer.flush()
+
+
+def _infra_failure(sr: StageResult) -> bool:
+    """Nothing happened at all: Loop never ran a turn and no report was written (bad binary, podman down, provider down)."""
+    return not sr.report and not sr.session.get("turns") and not sr.timed_out
+
+
+def _score_stage(tracer: Tracer, trace_id: str | None, sr: StageResult, s: dict) -> None:
+    if sr.stage == "patch":
+        status = "TIMEOUT" if sr.timed_out else (s.get("final_status") or s.get("lifecycle") or "NO_REPORT")
+        tracer.score(trace_id, "patch_status", status, "CATEGORICAL")
+        tracer.score(trace_id, "patch_verified", 1 if s.get("verified") else 0, "BOOLEAN")
+    elif sr.stage == "audit":
+        tracer.score(trace_id, "audit_status", "TIMEOUT" if sr.timed_out else (s.get("status") or "NO_REPORT"), "CATEGORICAL")
+        if s.get("findings_reported") is not None:
+            tracer.score(trace_id, "audit_findings", float(s["findings_reported"]), "NUMERIC")
+            sev = {str(k).lower(): v for k, v in (s.get("by_severity") or {}).items()}
+            tracer.score(trace_id, "audit_high_critical", float(sev.get("critical", 0) + sev.get("high", 0)), "NUMERIC")
+        if s.get("overall_risk"):
+            tracer.score(trace_id, "audit_overall_risk", str(s["overall_risk"]).upper(), "CATEGORICAL")
+    tracer.score(trace_id, f"{sr.stage}_turns", float(sr.session.get("turns") or 0), "NUMERIC")
+
+
+def _score_final(tracer: Tracer, trace_id: str | None, status: str, comment: str | None = None) -> None:
+    tracer.score(trace_id, "pipeline_status", status, "CATEGORICAL", comment=comment)
+
+
+def _finish(out: Path, result: dict, status: str) -> Outcome:
+    result["status"] = status
+    (out / "job.json").write_text(json.dumps(result, indent=2, default=str))
+    return Outcome(status, result)
+
+
+def _read(p: Path) -> str:
+    try:
+        return p.read_text(errors="replace")
+    except OSError:
+        return ""

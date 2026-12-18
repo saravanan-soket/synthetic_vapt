@@ -1,0 +1,21 @@
+# Load the URL list into the queue (idempotent: re-running skips repos already queued).
+# Put the list on the shared volume first, e.g. /projects/data/.../vapt/urls/github_1m.txt
+apiVersion: batch/v1
+kind: Job
+metadata: {name: vapt-ingest, namespace: vapt}
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: ingest
+        image: vapt-worker:latest
+        command: ["vapt", "ingest", "/urls/github_1m.txt"]
+        env:
+        - {name: VAPT_PREPULL, value: "0"}
+        envFrom: [{secretRef: {name: vapt-queue}}]
+        volumeMounts: [{name: urls, mountPath: /urls, readOnly: true}]
+      volumes:
+      - name: urls
+        hostPath: {path: /projects/data/datasets/code_data/vapt/urls, type: Directory}

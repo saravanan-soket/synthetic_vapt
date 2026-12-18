@@ -1,0 +1,44 @@
+# Worker image: loop + loop-defensive (built from the fork branch) + rootless podman + the pipeline.
+#
+#   podman build -f deploy/Dockerfile.worker -t vapt-worker:latest .
+#   (override the source: --build-arg LOOP_REPO=... --build-arg LOOP_REF=...)
+
+FROM docker.io/library/rust:1.88-bookworm AS build
+ARG LOOP_REPO=https://github.com/saravanan-soket/loop.git
+ARG LOOP_REF=feat/defensive-rust
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler cmake clang && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 -b "$LOOP_REF" "$LOOP_REPO" /src
+WORKDIR /src
+# default features include `telemetry` (Langfuse export + --trace-* flags)
+RUN cargo build --release -p loop-cli -p loop-defensive \
+ && install -m755 target/release/loop target/release/loop-defensive /usr/local/bin/ \
+ && git rev-parse HEAD > /usr/local/share/loop-commit
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git podman fuse-overlayfs slirp4netns uidmap python3 python3-venv tini \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/loop /usr/local/bin/loop-defensive /usr/local/bin/
+COPY --from=build /usr/local/share/loop-commit /usr/local/share/loop-commit
+
+# Rootless podman as an unprivileged user (loop-defensive requires rootless).
+RUN useradd -m -u 1000 vapt \
+ && echo "vapt:100000:65536" > /etc/subuid && echo "vapt:100000:65536" > /etc/subgid
+COPY deploy/containers.conf /etc/containers/containers.conf
+COPY deploy/storage.conf /home/vapt/.config/containers/storage.conf
+
+COPY pyproject.toml /opt/vapt/
+COPY vapt_pipeline /opt/vapt/vapt_pipeline
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir "/opt/vapt[postgres]" \
+ && chmod 755 /opt/venv/lib/python3*/site-packages/vapt_pipeline/bin/loop-trace-shim
+COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 755 /usr/local/bin/entrypoint.sh && chown -R vapt:vapt /home/vapt
+
+USER vapt
+ENV PATH=/opt/venv/bin:$PATH \
+    HOME=/home/vapt \
+    VAPT_DATA_DIR=/data \
+    LOOP_CODING_AGENT_DIR=/home/vapt/.loop/agent
+WORKDIR /home/vapt
+ENTRYPOINT ["tini", "--", "entrypoint.sh"]
+CMD ["vapt", "work", "-c", "2"]

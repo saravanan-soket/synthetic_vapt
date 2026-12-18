@@ -1,0 +1,60 @@
+# Worker pods. Each pod: its own rootless podman store (emptyDir) and VAPT_CONCURRENCY workers.
+# Pods pull from the shared Postgres queue (no static sharding: repo runtimes vary 1 min .. 2 h),
+# and exit when the queue is empty. Scale with `parallelism`.
+#
+# Throughput math: N pods x C workers / avg minutes per repo (patch+audit).
+#   e.g. 100 pods x 4 = 400 concurrent repos; at ~30 min/repo -> ~19k repos/day -> 1M in ~52 days.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: vapt-workers, namespace: vapt}
+spec:
+  completionMode: Indexed
+  completions: 100
+  parallelism: 100
+  backoffLimitPerIndex: 3
+  maxFailedIndexes: 100
+  template:
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 300   # SIGTERM -> workers finish/abandon; leases expire and are reclaimed
+      containers:
+      - name: worker
+        image: vapt-worker:latest
+        command: ["vapt", "work"]
+        securityContext:
+          privileged: true    # nested rootless podman (same trade-off as the docker-in-docker shard jobs)
+        resources:
+          requests: {cpu: "8", memory: 24Gi, ephemeral-storage: 80Gi}
+          limits:   {cpu: "16", memory: 40Gi, ephemeral-storage: 150Gi}   # each agent container: --memory 4g --cpus 4
+        env:
+        - {name: VAPT_CONCURRENCY, value: "4"}
+        - {name: VAPT_RUN_NAME, value: "vapt-1m-v1"}       # Langfuse tag + session prefix; bump per campaign
+        - {name: VAPT_TRACE_ENV, value: "vapt"}
+        - {name: VAPT_STAGES, value: "patch,audit"}
+        - {name: VAPT_PATCH_TIMEOUT, value: "3600"}
+        - {name: VAPT_AUDIT_TIMEOUT, value: "2700"}
+        - {name: VAPT_MAX_ATTEMPTS, value: "2"}
+        - {name: VAPT_MAX_REPO_MB, value: "1024"}
+        - {name: VAPT_EXIT_WHEN_EMPTY, value: "1"}
+        # - {name: VAPT_MODEL, value: "GLM-5.3"}
+        # - {name: VAPT_PROVIDER, value: "soket"}
+        # - {name: VAPT_REGISTRY_MIRROR, value: "registry-mirror.vapt.svc.cluster.local:5000"}
+        - name: VAPT_WORKER_PREFIX
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        envFrom:
+        - secretRef: {name: vapt-queue}
+        - secretRef: {name: vapt-langfuse}
+        volumeMounts:
+        - {name: results, mountPath: /data/results}
+        - {name: podman, mountPath: /home/vapt/.local/share/containers}
+        - {name: work, mountPath: /data/workers}
+        - {name: loop-agent, mountPath: /etc/loop-agent, readOnly: true}
+      volumes:
+      - name: results          # durable: reports, patches, full sessions (jsonl.gz)
+        hostPath: {path: /projects/data/datasets/code_data/vapt/results, type: DirectoryOrCreate}
+      - name: podman           # per-repo images die with the pod
+        emptyDir: {sizeLimit: 120Gi}
+      - name: work
+        emptyDir: {sizeLimit: 40Gi}
+      - name: loop-agent
+        secret: {secretName: vapt-loop-agent}

@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Stand-in for `loop-defensive patch|audit <url>` with the same on-disk contract:
+
+- expects the bare clone at $HOME/.cache/defensive/git/<owner>__<name> (reuses it, like clone_bare)
+- runs $DEFENSIVE_LOOP_BIN (the shim) with LOOP_CODING_AGENT_SESSION_DIR under $HOME/.cache/defensive/loop/<id>/sessions
+- writes $DEFENSIVE_RUNS/{repo|audit}/<slug>/<run_id>/report.json (+ findings.json, report.md) and a `latest` link
+"""
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+stage, url = sys.argv[1], sys.argv[2]
+m = re.match(r"https://github\.com/([\w.-]+)/([\w.-]+)$", url)
+owner, name = m.group(1), m.group(2)
+home = Path(os.environ["HOME"])
+bare = home / ".cache/defensive/git" / f"{owner}__{name}"
+if not (bare / "HEAD").exists():
+    print("clone missing: pipeline pre-clone not reused", file=sys.stderr); sys.exit(3)
+sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=bare, capture_output=True, text=True).stdout.strip()
+
+server = "defensive" if stage == "patch" else "defensive-audit"
+stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+cfg = home / ".cache/defensive/loop" / f"{server}-{stamp}"
+(cfg / "sessions").mkdir(parents=True, exist_ok=True)
+env = dict(os.environ, LOOP_CODING_AGENT_DIR=str(cfg), LOOP_CODING_AGENT_SESSION_DIR=str(cfg / "sessions"))
+r = subprocess.run([os.environ["DEFENSIVE_LOOP_BIN"], "--cwd", str(cfg / "agent-cwd"), "--print", f"/{stage} {url}"], env=env)
+if r.returncode != 0:
+    sys.exit(r.returncode)
+
+slug = f"{owner}-{name}".lower()
+run_id = f"{slug}-{stamp}"
+base = Path(os.environ["DEFENSIVE_RUNS"]) / ("repo" if stage == "patch" else "audit") / slug
+run_dir = base / run_id
+(run_dir / "task" / "baseline").mkdir(parents=True)
+(run_dir / "task" / "baseline" / "README.md").write_text("source tree, must not be copied")
+if stage == "patch":
+    (run_dir / "attempt-1").mkdir()
+    (run_dir / "attempt-1" / "candidate.patch").write_text("--- a/x\n+++ b/x\n")
+    report = {"label": f"{owner}/{name}", "commit": sha, "language": "Python", "lifecycle": "VERIFIED",
+              "best": {"final_status": "PATCH_VERIFIED"}, "stages": []}
+else:
+    report = {"url": url, "run_id": run_id, "status": "AUDITED",
+              "findings": {"total_submitted": 3, "reported": 2, "dropped_uncited": 1,
+                           "by_severity": {"high": 1, "medium": 1}, "by_confidence": {"confirmed": 2}}}
+    (run_dir / "findings.json").write_text(json.dumps({"repo": url, "commit": sha, "overview": {"overall_risk": "high"}, "findings": []}))
+(run_dir / "report.json").write_text(json.dumps(report))
+(run_dir / "report.md").write_text(f"# {stage} report for {owner}/{name}\n")
+os.symlink(run_id, base / "latest")
+sys.exit(0)

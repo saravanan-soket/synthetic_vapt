@@ -1,0 +1,28 @@
+[project]
+name = "vapt-pipeline"
+version = "0.1.0"
+description = "Ingest GitHub repo URLs, run loop-defensive /patch and /audit on each in a sandbox, and capture every trace in Langfuse"
+requires-python = ">=3.11"
+dependencies = [
+    "langfuse>=4.0,<5",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+vapt = "vapt_pipeline.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["vapt_pipeline*"]
+
+[tool.setuptools.package-data]
+vapt_pipeline = ["bin/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

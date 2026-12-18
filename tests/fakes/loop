@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Stand-in for `loop --print`: records argv + TRACEPARENT, writes a sessions.db, prints a trace id."""
+import json, os, sqlite3, sys, time
+from pathlib import Path
+
+if sys.argv[1:] == ["--help"]:
+    print("  --print <PRINT>\n  --cwd <CWD>\n  --no-web\n  --trace-session <S>\n  --trace-tag <T>\n  --trace-parent <P>")
+    sys.exit(0)
+rec = Path(os.environ["FAKE_LOOP_RECORD"])
+with rec.open("a") as fh:
+    fh.write(json.dumps({"argv": sys.argv[1:], "traceparent": os.environ.get("TRACEPARENT"),
+                         "langfuse_host": os.environ.get("LANGFUSE_HOST")}) + "\n")
+
+cwd = sys.argv[sys.argv.index("--cwd") + 1]
+db = Path(os.environ["LOOP_CODING_AGENT_SESSION_DIR"]) / "sessions.db"
+con = sqlite3.connect(db)
+con.executescript("""
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, parent_session_id TEXT, active_leaf_id TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS session_entries (session_id TEXT NOT NULL, entry_id TEXT NOT NULL, parent_id TEXT, entry_seq INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (session_id, entry_id));
+""")
+sid = f"s{time.time_ns()}"
+con.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)", (sid, cwd, None, None, None, int(time.time() * 1000)))
+entries = [
+    {"type": "message", "message": {"role": "user", "content": "go"}},
+    {"type": "message", "message": {"role": "assistant", "model": "GLM-5.3", "usage": {"input": 100, "output": 20, "reasoning": 5},
+        "content": [{"type": "thinking", "thinking": "plan the audit"}, {"type": "toolCall", "name": "mcp__defensive__prepare_task", "arguments": {}}]}},
+    {"type": "message", "message": {"role": "toolResult", "toolName": "mcp__defensive__prepare_task", "content": [{"type": "text", "text": "ok"}]}},
+    {"type": "message", "message": {"role": "assistant", "model": "GLM-5.3", "usage": {"input": 150, "output": 30}, "content": [{"type": "text", "text": "done"}]}},
+]
+for i, e in enumerate(entries):
+    con.execute("INSERT INTO session_entries VALUES (?,?,?,?,?)", (sid, f"e{i}", None, i, json.dumps(e)))
+con.commit()
+con.close()
+print("loop-trace-id: " + "ab" * 16, file=sys.stderr)
+print("final answer")

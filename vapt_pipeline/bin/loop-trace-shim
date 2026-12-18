@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# DEFENSIVE_LOOP_BIN shim.
+#
+# `loop-defensive patch|audit` runs `loop --print` but does not forward Loop's
+# --trace-* flags. This shim adds them from VAPT_TRACE_* env vars, then execs
+# the real loop, so every Loop trace carries the repo's Langfuse session id,
+# tags and metadata. TRACEPARENT (inherited) nests it under the pipeline span.
+set -euo pipefail
+
+real="${VAPT_REAL_LOOP_BIN:?VAPT_REAL_LOOP_BIN is not set}"
+# Loop builds without the telemetry feature (or older releases) reject --trace-*; run them unlabelled.
+if ! "$real" --help 2>/dev/null | grep -q -- '--trace-session'; then
+  echo "loop-trace-shim: $real has no --trace-* flags; Loop spans will not carry repo labels" >&2
+  exec "$real" "$@"
+fi
+args=()
+[[ -n "${VAPT_TRACE_SESSION:-}" ]] && args+=(--trace-session "$VAPT_TRACE_SESSION")
+[[ -n "${VAPT_TRACE_ENV:-}" ]] && args+=(--trace-env "$VAPT_TRACE_ENV")
+# Newline-separated lists (values may contain spaces, not newlines).
+if [[ -n "${VAPT_TRACE_TAGS:-}" ]]; then
+  while IFS= read -r t; do [[ -n "$t" ]] && args+=(--trace-tag "$t"); done <<< "$VAPT_TRACE_TAGS"
+fi
+if [[ -n "${VAPT_TRACE_METADATA:-}" ]]; then
+  while IFS= read -r m; do [[ -n "$m" ]] && args+=(--trace-metadata "$m"); done <<< "$VAPT_TRACE_METADATA"
+fi
+
+exec "$real" ${args[@]+"${args[@]}"} "$@"

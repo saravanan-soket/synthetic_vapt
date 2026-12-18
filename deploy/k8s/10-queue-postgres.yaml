@@ -1,0 +1,36 @@
+# Job queue. Small: ~1M rows x ~2 KB result JSON. Any existing Postgres works too
+# (use a separate database from Langfuse's own Postgres).
+apiVersion: v1
+kind: Service
+metadata: {name: vapt-queue, namespace: vapt}
+spec:
+  selector: {app: vapt-queue}
+  ports: [{port: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: vapt-queue, namespace: vapt}
+spec:
+  serviceName: vapt-queue
+  replicas: 1
+  selector: {matchLabels: {app: vapt-queue}}
+  template:
+    metadata: {labels: {app: vapt-queue}}
+    spec:
+      containers:
+      - name: postgres
+        image: docker.io/library/postgres:16
+        env:
+        - {name: POSTGRES_USER, value: vapt}
+        - {name: POSTGRES_DB, value: vapt}
+        - name: POSTGRES_PASSWORD
+          value: CHANGE_ME   # must match vapt-queue secret
+        args: ["-c", "max_connections=500"]
+        ports: [{containerPort: 5432}]
+        volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+        resources: {requests: {cpu: "1", memory: 2Gi}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 20Gi}}
