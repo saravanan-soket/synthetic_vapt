@@ -50,8 +50,9 @@ How the join works: Loop reads `LANGFUSE_HOST/_PUBLIC_KEY/_SECRET_KEY` and `TRAC
 `loop-defensive` starts `$DEFENSIVE_LOOP_BIN`, which the pipeline points at
 [`loop-trace-shim`](vapt_pipeline/bin/loop-trace-shim). The shim adds `--trace-session/--trace-tag/--trace-metadata`
 and execs the real `loop`. The pipeline sets `TRACEPARENT` to the `vapt.patch`/`vapt.audit` span, so Loop's
-`loop.print` root becomes that span's child. Trace ids are deterministic
-(`create_trace_id(seed=run:repo:attempt)`) and are stored in the queue as each job starts.
+`loop.print` root becomes that span's child. Each attempt gets a fresh trace id, stored in the queue and
+`job.json` as the job starts. A stage that dies on a model/transport error is re-run (`VAPT_STAGE_RETRIES`), and
+each try shows up as its own `vapt.<stage>` span.
 
 ## Local quickstart
 
@@ -103,10 +104,17 @@ kubectl apply -f deploy/k8s/30-workers.yaml          # scale with parallelism / 
 results/<sha1(repo)[:2]>/<owner>__<name>/
   job.json                         status, clone sha, per-stage summary, trace id
   patch/  run/report.md report.json attempt-*/candidate.patch agent_tests.patch grade.json NN_stage.json
-          session.jsonl.gz         every Loop session entry (lossless: thinking, tool calls, results, usage)
+          transcript.jsonl         one event per line: user | reasoning | response | tool_call | tool_result
+          session.jsonl.gz         every Loop session entry, raw (lossless)
           stdout.log stderr.log
-  audit/  run/report.md report.json findings.json …  session.jsonl.gz  stdout.log stderr.log
+  patch.try1/                      a try killed by a model/transport error (same layout), if any
+  audit/  run/report.md report.json findings.json …  transcript.jsonl  session.jsonl.gz  stdout.log stderr.log
 ```
+
+`transcript.jsonl` events carry `stage, session_id, seq, ts, turn, model`. Assistant events also carry `usage`
+and `stop_reason` (on the turn's first event), and an `error` when the turn failed. Tool events carry `tool` and
+`call_id`; calls also have `arguments`, and results have `text` and `is_error`. Nothing is truncated.
+`session_capture.transcript_from_session_gz()` rebuilds a transcript from a saved `session.jsonl.gz`.
 
 The pipeline never copies source trees (`baseline/`, `src/`, `source/`, …). Files over 2 MB are skipped.
 

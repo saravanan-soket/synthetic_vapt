@@ -57,6 +57,10 @@ class Settings:
     audit_timeout: int = field(default_factory=lambda: _int("VAPT_AUDIT_TIMEOUT", 3600))
     clone_timeout: int = field(default_factory=lambda: _int("VAPT_CLONE_TIMEOUT", 300))
     max_repo_mb: int = field(default_factory=lambda: _int("VAPT_MAX_REPO_MB", 1024))
+    # Loop gives up when the model sends no response headers for this long (long contexts need minutes).
+    response_timeout_ms: int = field(default_factory=lambda: _int("VAPT_RESPONSE_TIMEOUT_MS", 600_000))
+    # Re-run a stage that died on a model/transport error (Loop does not retry those mid-episode).
+    stage_retries: int = field(default_factory=lambda: _int("VAPT_STAGE_RETRIES", 1))
 
     # queue behaviour
     max_attempts: int = field(default_factory=lambda: _int("VAPT_MAX_ATTEMPTS", 2))

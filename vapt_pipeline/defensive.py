@@ -17,6 +17,11 @@ from .urls import Repo
 
 SHIM = Path(__file__).parent / "bin" / "loop-trace-shim"
 TRACE_ID_RE = re.compile(r"^loop-trace-id: ([0-9a-f]{32})\s*$", re.M)
+MODEL_ERROR_RE = re.compile(
+    r"timed out waiting for model|sse error|transport error|error decoding response|connection (reset|closed|refused)"
+    r"|\b(429|500|502|503|504)\b|rate limit|overloaded|generation_budget timeout",
+    re.I,
+)
 
 # Where each workflow writes: $DEFENSIVE_RUNS/<subdir>/<slug>/<run_id>/
 RUN_SUBDIR = {"patch": "repo", "audit": "audit"}
@@ -43,10 +48,24 @@ class StageResult:
     def ok(self) -> bool:
         return not self.timed_out and self.exit_code == 0 and bool(self.report)
 
+    @property
+    def error(self) -> str | None:
+        """Loop's own last error line, e.g. `loop: timed out waiting for model response (60s); ...`."""
+        lines = [l for l in self.stderr_tail.splitlines() if l.startswith("loop: ")]
+        return lines[-1][6:].strip() if lines else None
+
+    @property
+    def model_error(self) -> bool:
+        """The episode died on the model endpoint, not on the agent's work: worth re-running."""
+        if self.ok or self.timed_out or self.report.get("findings") or (self.report.get("best") or {}):
+            return False
+        return bool(self.error and MODEL_ERROR_RE.search(self.error))
+
     def summary(self) -> dict:
         r = self.report
         out = {
             "stage": self.stage, "ok": self.ok, "exit_code": self.exit_code, "timed_out": self.timed_out,
+            "error": self.error, "model_error": self.model_error,
             "secs": round(self.secs, 1), "loop_trace_id": self.loop_trace_id,
             "session": {k: v for k, v in self.session.items() if k != "tools"},
             "artifacts": self.artifacts,
@@ -131,7 +150,10 @@ def run_stage(
         artifacts = copy_artifacts(run_dir, out_dir / "run", settings.max_artifact_bytes)
 
     session = session_capture.export(
-        cache_loop, since=t0, out=(out_dir / "session.jsonl.gz") if settings.save_sessions else None
+        cache_loop, since=t0,
+        out=(out_dir / "session.jsonl.gz") if settings.save_sessions else None,
+        transcript=(out_dir / "transcript.jsonl") if settings.save_sessions else None,
+        stage=stage,
     )
     return StageResult(
         stage=stage, exit_code=code, timed_out=timed_out, secs=secs, loop_trace_id=m[-1] if m else None,
