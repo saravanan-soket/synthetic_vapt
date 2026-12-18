@@ -57,13 +57,16 @@ and execs the real `loop`. The pipeline sets `TRACEPARENT` to the `vapt.patch`/`
 
 ```bash
 # 1. build the agent from the fork (the telemetry feature is on by default)
-git clone -b feat/defensive-rust https://github.com/saravanan-soket/loop ~/src/loop-defensive
-cd ~/src/loop-defensive && cargo build --release -p loop-cli -p loop-defensive
+git clone -b feat/defensive-rust https://github.com/saravanan-soket/loop.git
+(cd loop && cargo build --release -p loop-cli -p loop-defensive)
+export LOOP_RELEASE="$PWD/loop/target/release"
 
 # 2. install the pipeline
-cd ~/Desktop/soket/synthetic_vapt
+git clone https://github.com/saravanan-soket/synthetic_vapt.git
+cd synthetic_vapt
 pip install -e '.[dev]'            # add [postgres] for a Postgres queue
-cp .env.example .env               # set LANGFUSE_*, VAPT_DEFENSIVE_BIN, VAPT_LOOP_BIN
+cp .env.example .env               # set LANGFUSE_*; point the binaries at the build from step 1:
+sed -i "s|^VAPT_DEFENSIVE_BIN=.*|VAPT_DEFENSIVE_BIN=$LOOP_RELEASE/loop-defensive|; s|^VAPT_LOOP_BIN=.*|VAPT_LOOP_BIN=$LOOP_RELEASE/loop|" .env
 vapt doctor                        # binaries, --trace-* support, rootless podman, Loop auth, Langfuse auth, queue
 
 # 3. one repo end to end, then scale up
@@ -75,8 +78,8 @@ vapt export results.jsonl --status done skipped failed
 vapt requeue --status failed
 ```
 
-`~/.local/bin/loop` (0.3.2) on this machine is too old. It has no `--trace-*`/`--no-web` flags,
-which `loop-defensive` and the shim need. Point `VAPT_LOOP_BIN` at the fork build.
+Use the `loop` built from the fork, not a released `loop` already on your `PATH`. Older releases (for example
+0.3.2) have no `--trace-*`/`--no-web` flags, which `loop-defensive` and the shim need. `vapt doctor` flags this.
 
 ## Cluster (k8s)
 
