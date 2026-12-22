@@ -301,6 +301,18 @@ def condense_transcript(events: list[dict]) -> str:
 def judge_stage(client: Client, stage_dir: Path, stage: str, summary: dict | None, max_chars: int = 120_000) -> dict:
     """Grade one stage dir; writes and returns judge.json. Never raises: errors land in the result."""
     t0 = time.time()
+    j = _judge_once(client, stage_dir, stage, summary, max_chars)
+    if j.get("error") and re.search(r"HTTP 5\d\d|timed? ?out", j["error"], re.I) and max_chars > 20_000:
+        # Gateways that time out before the first token: a smaller prompt starts streaming sooner.
+        j = _judge_once(client, stage_dir, stage, summary, max_chars // 2)
+        j["judge"]["shrunk_after"] = "gateway error at full evidence budget"
+    j["judge"]["secs"] = round(time.time() - t0, 1)
+    (stage_dir / "judge.json").write_text(json.dumps(j, indent=2, default=str))
+    return j
+
+
+def _judge_once(client: Client, stage_dir: Path, stage: str, summary: dict | None, max_chars: int) -> dict:
+    t0 = time.time()
     meta = {"model": client.ep.model, "provider": client.ep.provider, "base_url": client.ep.base_url}
     evidence = build_evidence(stage_dir, stage, summary, max_chars)
     dims = DIMENSIONS[stage]
@@ -334,7 +346,6 @@ def judge_stage(client: Client, stage_dir: Path, stage: str, summary: dict | Non
     meta["created_at"] = time.time()
     result["judge"] = meta
     result["stage"] = stage
-    (stage_dir / "judge.json").write_text(json.dumps(result, indent=2, default=str))
     return result
 
 

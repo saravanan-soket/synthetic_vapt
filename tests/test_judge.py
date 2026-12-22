@@ -152,6 +152,10 @@ def test_judge_stage_retries_repairs_and_writes(tmp_path, llm, monkeypatch):
     j = judge.judge_stage(judge.Client(ep, timeout=10, retries=0), sd, "audit", None)
     assert j["verdict"] == "pass" and j["reasoning"] == "checked the patch" and llm.requests[-1]["body"]["stream"] is False
 
+    llm.replies = [(504, "")]  # gateway timeout at full budget -> one retry with half the evidence
+    j = judge.judge_stage(judge.Client(ep, timeout=10, retries=0), sd, "audit", None)
+    assert j["verdict"] == "pass" and j["judge"]["shrunk_after"]
+
     llm.replies = [(400, "")]
     bad = judge.judge_stage(judge.Client(ep, timeout=10, retries=0), sd, "audit", None)
     assert bad["verdict"] is None and "HTTP 400" in bad["error"]
