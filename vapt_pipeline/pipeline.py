@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import judge
 from .config import Settings
 from .defensive import StageResult, run_stage
 from .queue import Job
@@ -15,6 +17,7 @@ from .sandbox import CloneError, WorkerSandbox
 from .tracing import Tracer, loop_trace_env, truncate
 from .urls import Repo, parse
 
+log = logging.getLogger(__name__)
 
 class Retryable(Exception):
     """Infra failure: put the job back (until attempts run out)."""
@@ -104,6 +107,10 @@ def process(job: Job, sandbox: WorkerSandbox, tracer: Tracer, settings: Settings
                         raise Retryable(f"{stage} produced nothing: exit={sr.exit_code} stderr={sr.stderr_tail[-600:]}")
                     break
 
+            # n+1. LLM judge over each stage's final output + workflow (never fails the job)
+            if settings.judge and result["stages"]:
+                run_judges(settings, tracer, trace_id, out, result)
+
             result["finished_at"] = time.time()
             root.update(output={k: v for k, v in result.items() if k in ("clone", "stages")})
             _score_final(tracer, trace_id, "done")
@@ -116,6 +123,21 @@ def process(job: Job, sandbox: WorkerSandbox, tracer: Tracer, settings: Settings
     finally:
         sandbox.cleanup(repo, job_dir)
         tracer.flush()
+
+
+def run_judges(settings: Settings, tracer: Tracer, trace_id: str | None, out: Path, result: dict) -> None:
+    """Grade every stage in result["stages"]; summaries go into the stage summary, details into <stage>/judge.json."""
+    try:
+        client = judge.Client(judge.resolve_endpoint(settings), settings.judge_timeout, settings.judge_max_tokens)
+    except judge.JudgeError as e:
+        log.warning("judge disabled for %s: %s", result.get("repo"), e)
+        for s in result["stages"].values():
+            s["judge"] = {"error": str(e)}
+        return
+    for stage, summary in result["stages"].items():
+        j = judge.judge_stage(client, out / stage, stage, summary, settings.judge_max_chars)
+        summary["judge"] = judge.short(j)
+        judge.record(tracer, trace_id, stage, j)
 
 
 def _infra_failure(sr: StageResult) -> bool:

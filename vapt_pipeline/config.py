@@ -71,6 +71,15 @@ class Settings:
     keep_workdir: bool = field(default_factory=lambda: os.environ.get("VAPT_KEEP_WORKDIR", "0") == "1")
     max_artifact_bytes: int = field(default_factory=lambda: _int("VAPT_MAX_ARTIFACT_BYTES", 2_000_000))
 
+    # LLM judge: grades each stage's output and workflow. Same endpoint as the agent unless overridden.
+    judge: bool = field(default_factory=lambda: os.environ.get("VAPT_JUDGE", "1") != "0")
+    judge_model: str | None = field(default_factory=lambda: os.environ.get("VAPT_JUDGE_MODEL") or None)
+    judge_provider: str | None = field(default_factory=lambda: os.environ.get("VAPT_JUDGE_PROVIDER") or None)
+    judge_base_url: str | None = field(default_factory=lambda: os.environ.get("VAPT_JUDGE_BASE_URL") or None)
+    judge_timeout: int = field(default_factory=lambda: _int("VAPT_JUDGE_TIMEOUT", 600))
+    judge_max_chars: int = field(default_factory=lambda: _int("VAPT_JUDGE_MAX_CHARS", 120_000))
+    judge_max_tokens: int = field(default_factory=lambda: _int("VAPT_JUDGE_MAX_TOKENS", 12_000))
+
     # Langfuse labels
     run_name: str = field(default_factory=lambda: os.environ.get("VAPT_RUN_NAME", "vapt"))
     trace_env: str = field(default_factory=lambda: os.environ.get("VAPT_TRACE_ENV", "vapt"))
